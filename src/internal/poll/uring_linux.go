@@ -273,8 +273,7 @@ func newFileRing() (*fileRing, error) {
 	// Keep one stable submitter per ring on Linux 6.1, where a
 	// rotating submitter produced occasional ECANCELED completions.
 	// The thread mode can also be exercised on newer kernels.
-	issuer, _ := syscall.Getenv("GOIOURINGISSUER")
-	if !unix.KernelVersionGE(6, 2) || issuer == "thread" {
+	if forceThreadIssuer || !unix.KernelVersionGE(6, 2) {
 		r.kick = make(chan struct{}, 1)
 		r.issuerDone = make(chan struct{})
 		go r.issue()

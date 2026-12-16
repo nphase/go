@@ -16,9 +16,19 @@ import (
 // A single policy applies to both directions. Separate policies use
 // read=...,write=... in either order. Unspecified directions use auto.
 // Invalid settings disable both directions to avoid unexpected ring use.
-var feedbackMode = func() bool { s, _ := syscall.Getenv("GOIOURING"); return s == "learn" }()
-var uringDepth, depthValid = loadRingDepth()
-var directConfig, directConfigValid = loadDirectConfig()
+var (
+	directSetting, _                = syscall.Getenv("GOIOURING")
+	feedbackMode                    = directSetting == "learn"
+	uringDepth, depthValid          = loadRingDepth()
+	directConfig, directConfigValid = loadDirectConfig()
+
+	// Rings are initialized lazily, sometimes long after the first open.
+	// Use a single issuer policy across rings and pool generations.
+	forceThreadIssuer = func() bool {
+		s, _ := syscall.Getenv("GOIOURINGISSUER")
+		return s == "thread"
+	}()
+)
 
 // Every allowed size is a power of two. Validate before allocating
 // slots, mapping rings, or registering buffers.
@@ -70,8 +80,7 @@ func loadDirectConfig() (directPolicies, bool) {
 	if !depthValid {
 		return directPolicies{}, false
 	}
-	s, _ := syscall.Getenv("GOIOURING")
-	return parseDirectConfig(s)
+	return parseDirectConfig(directSetting)
 }
 
 func parseDirectConfig(s string) (directPolicies, bool) {

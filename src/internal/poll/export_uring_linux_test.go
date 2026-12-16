@@ -200,3 +200,11 @@ func RingBufferRange() (uintptr, uintptr, error) {
 	start := uintptr(unsafe.Pointer(&r.fixed[0]))
 	return start, start + uintptr(len(r.fixed)), nil
 }
+
+func RingUsesThread() (bool, error) {
+	r, err := fileRings[0].get()
+	if err != nil {
+		return false, err
+	}
+	return r.kick != nil, nil
+}

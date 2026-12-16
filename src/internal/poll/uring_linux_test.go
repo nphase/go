@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"internal/poll"
+	"internal/syscall/unix"
 	"io"
 	"os"
 	"runtime"
@@ -562,4 +563,30 @@ func TestIOUringBufferInheritance(t *testing.T) {
 		}
 	}
 	t.Fatalf("no mapping flags for registered memory at %#x", start)
+}
+
+// A late environment change must not change the submission strategy
+// when another ring is initialized or the pool is reopened.
+func TestIOUringIssuer(t *testing.T) {
+	if os.Getenv("GO_TEST_URING") != "required" || poll.ConfiguredRingLimit() == 0 {
+		t.Skip("requires strict ring mode")
+	}
+	want := os.Getenv("GOIOURINGISSUER") == "thread" || !unix.KernelVersionGE(6, 2)
+	if want {
+		t.Setenv("GOIOURINGISSUER", "")
+	} else {
+		t.Setenv("GOIOURINGISSUER", "thread")
+	}
+	f, err := os.OpenFile(t.TempDir()+"/data", os.O_CREATE|os.O_RDWR|syscall.O_DIRECT, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	got, err := poll.RingUsesThread()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("dedicated issuer = %v, want %v", got, want)
+	}
 }
