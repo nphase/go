@@ -11,6 +11,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"slices"
+	"strconv"
 	"sync"
 	"syscall"
 	"testing"
@@ -24,12 +25,42 @@ var ringEnters func() uint64
 var directSyncs func() uint64
 var ringHeads func() [4]uint32
 
-func processCPU(b *testing.B) int64 {
+func processUsage(b *testing.B) syscall.Rusage {
 	var u syscall.Rusage
 	if err := syscall.Getrusage(syscall.RUSAGE_SELF, &u); err != nil {
 		b.Fatal(err)
 	}
-	return u.Utime.Nano() + u.Stime.Nano()
+	return u
+}
+
+// Keep the number of callers fixed across backends. A positive limit
+// bounds concurrent file calls, including ordinary blocking syscalls.
+// A positive rate spaces requests on a common schedule. Late workers
+// catch up without skipping requests or resetting the clock.
+func benchSetting(b *testing.B, key string, max int) int {
+	s := os.Getenv(key)
+	if s == "" {
+		return 0
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 0 || n > max {
+		b.Fatalf("%s must be between 0 and %d", key, max)
+	}
+	return n
+}
+
+func scheduledOffset(j, rate int) time.Duration {
+	return time.Duration(j) * time.Second / time.Duration(rate)
+}
+
+func TestIOUringSchedule(t *testing.T) {
+	// The requests are interleaved by worker, with no accumulated
+	// rounding error when the interval is a fraction of a nanosecond.
+	for i, want := range []time.Duration{0, 333333333, 666666666, time.Second} {
+		if got := scheduledOffset(i, 3); got != want {
+			t.Fatalf("offset %d: got %v, want %v", i, got, want)
+		}
+	}
 }
 
 func directBlock() []byte {
@@ -81,6 +112,8 @@ func benchIO(b *testing.B, mode string) {
 	if !info.Mode().IsRegular() || blocks == 0 {
 		b.Fatal("expected a regular file of at least 4096 bytes")
 	}
+	limit := benchSetting(b, "GO_URING_BENCH_LIMIT", 256)
+	rate := benchSetting(b, "GO_URING_BENCH_IOPS", 1000000000)
 	for _, depth := range []int{1, 8, 16, 32, 64, 128, 256} {
 		b.Run(fmt.Sprintf("workers=%d", depth), func(b *testing.B) {
 			var before uint32
@@ -107,12 +140,19 @@ func benchIO(b *testing.B, mode string) {
 			if blocks < uint64(count) {
 				b.Fatal("need at least one block per worker")
 			}
+			var gate chan struct{}
+			if limit > 0 {
+				gate = make(chan struct{}, limit)
+			}
+			var epoch time.Time
 			writes := make([]int, count)
-			// Sample every read for short tests, bounding long runs to about
+			// Sample every operation for short tests, bounding long runs to about
 			// one million timings. Use worker-local slices to avoid contention.
 			stride := 1 + (b.N-1)/(1<<20)
 			timings := make([][]time.Duration, count)
 			writeSamples := make([][]bool, count)
+			waits := make([][]time.Duration, count)
+			calls := make([][]time.Duration, count)
 			var wg, ready sync.WaitGroup
 			ready.Add(count)
 			start := make(chan struct{})
@@ -130,15 +170,31 @@ func benchIO(b *testing.B, mode string) {
 					perWorker := blocks / uint64(count)
 					lat := make([]time.Duration, 0, 1+(b.N-1)/count/stride)
 					directions := make([]bool, 0, cap(lat))
+					var waitTimes, callTimes []time.Duration
+					if limit > 0 || rate > 0 {
+						waitTimes = make([]time.Duration, 0, cap(lat))
+						callTimes = make([]time.Duration, 0, cap(lat))
+					}
 					ready.Done()
 					<-start
 					for j := i; j < b.N; j += count {
 						offset := int64((r.Uint64N(perWorker)*uint64(count) + uint64(i)) * 4096)
 						isWrite := mode == "write" || mode == "mixed" && r.Uint64N(10) < 3
 						sample := (j/count)%stride == 0
-						var t time.Time
-						if sample {
+						var t, admitted time.Time
+						if rate > 0 {
+							t = epoch.Add(scheduledOffset(j, rate))
+							if delay := time.Until(t); delay > 0 {
+								time.Sleep(delay)
+							}
+						} else if sample {
 							t = time.Now()
+						}
+						if gate != nil {
+							gate <- struct{}{}
+						}
+						if sample && (limit > 0 || rate > 0) {
+							admitted = time.Now()
 						}
 						var n int
 						var err error
@@ -148,31 +204,55 @@ func benchIO(b *testing.B, mode string) {
 						} else {
 							n, err = f.ReadAt(buf, offset)
 						}
+						var elapsed time.Duration
+						if sample {
+							elapsed = time.Since(t)
+						}
+						if gate != nil {
+							<-gate
+						}
 						if n != 4096 || err != nil {
 							b.Errorf("I/O: %d %v", n, err)
 							return
 						}
 						if sample {
-							lat = append(lat, time.Since(t))
+							lat = append(lat, elapsed)
+							if limit > 0 || rate > 0 {
+								wait := admitted.Sub(t)
+								waitTimes = append(waitTimes, wait)
+								callTimes = append(callTimes, elapsed-wait)
+							}
 							directions = append(directions, isWrite)
 						}
 					}
 					writes[i] = nw
+					waits[i], calls[i] = waitTimes, callTimes
 					timings[i] = lat
 					writeSamples[i] = directions
 				})
 			}
 			ready.Wait()
 			b.SetBytes(4096)
-			cpu := processCPU(b)
+			beforeUsage := processUsage(b)
 			b.ResetTimer()
+			epoch = time.Now()
 			close(start)
 			wg.Wait()
 			b.StopTimer()
-			b.ReportMetric(float64(processCPU(b)-cpu)/float64(b.N), "cpu-ns/op")
+			afterUsage := processUsage(b)
+			cpu := afterUsage.Utime.Nano() - beforeUsage.Utime.Nano() + afterUsage.Stime.Nano() - beforeUsage.Stime.Nano()
+			b.ReportMetric(float64(cpu)/float64(b.N), "cpu-ns/op")
+			switches := afterUsage.Nvcsw - beforeUsage.Nvcsw + afterUsage.Nivcsw - beforeUsage.Nivcsw
+			b.ReportMetric(float64(switches)/float64(b.N), "ctxsw/op")
+			if limit > 0 || rate > 0 {
+				for label, group := range map[string][]time.Duration{"wait": slices.Concat(waits...), "call": slices.Concat(calls...)} {
+					slices.Sort(group)
+					b.ReportMetric(float64(group[(len(group)*99-1)/100])/1e3, label+"-p99-us")
+				}
+			}
 			samples := slices.Concat(timings...)
 			if len(samples) == 0 {
-				b.Fatal("no successful reads")
+				b.Fatal("no successful operations")
 			}
 			if mode == "mixed" {
 				var reads, writes []time.Duration
@@ -193,6 +273,7 @@ func benchIO(b *testing.B, mode string) {
 				}
 			}
 			slices.Sort(samples)
+			b.ReportMetric(float64(samples[(len(samples)*999-1)/1000])/1e3, "p999-us")
 			for _, q := range []int{50, 99} {
 				b.ReportMetric(float64(samples[(len(samples)*q-1)/100])/1e3, fmt.Sprintf("p%d-us", q))
 			}
