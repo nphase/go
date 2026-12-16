@@ -20,6 +20,8 @@ type FD struct {
 	// Lock sysfd and serialize access to Read and Write methods.
 	fdmu fdMutex
 
+	directState
+
 	// System file descriptor. Immutable until Close.
 	Sysfd int
 
@@ -79,6 +81,7 @@ func (fd *FD) destroy() error {
 	// so this must be executed before CloseFunc.
 	fd.pd.close()
 
+	fd.releaseDirect()
 	err := fd.SysFile.destroy(fd.Sysfd)
 
 	fd.Sysfd = -1
@@ -93,6 +96,7 @@ func (fd *FD) Close() error {
 		return errClosing(fd.isFile)
 	}
 
+	fd.cancelDirect()
 	// Unblock any I/O.  Once it all unblocks and returns,
 	// so that it cannot be referring to fd.sysfd anymore,
 	// the final decref will close fd.sysfd. This should happen
@@ -184,6 +188,9 @@ func (fd *FD) Pread(p []byte, off int64) (int, error) {
 		p = p[:maxRW]
 	}
 	n, err := ignoringEINTR2(func() (int, error) {
+		if n, err, ok := fd.directIO(p, off, false); ok {
+			return n, err
+		}
 		return syscall.Pread(fd.Sysfd, p, off)
 	})
 	if err != nil {
@@ -415,7 +422,10 @@ func (fd *FD) Pwrite(p []byte, off int64) (int, error) {
 		if fd.IsStream && max-nn > maxRW {
 			max = nn + maxRW
 		}
-		n, err := syscall.Pwrite(fd.Sysfd, p[nn:max], off+int64(nn))
+		n, err, ok := fd.directIO(p[nn:max], off+int64(nn), true)
+		if !ok {
+			n, err = syscall.Pwrite(fd.Sysfd, p[nn:max], off+int64(nn))
+		}
 		if err == syscall.EINTR {
 			continue
 		}
