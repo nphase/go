@@ -245,11 +245,18 @@ func newFileRing() (*fileRing, error) {
 		r.event.Close()
 		return nil, errno
 	}
-	// Strict benchmark variant: registration failure must be observable.
 	// Index zero covers all slots. Each request addresses its own 4 KiB
 	// subrange in the single registered memory region.
 	r.fixed, err = syscall.Mmap(-1, 0, uringBlock*int(uringDepth), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_PRIVATE|syscall.MAP_ANON)
 	if err != nil {
+		r.event.Close()
+		return nil, err
+	}
+	// Linux forbids concurrent fork and direct I/O into private mappings
+	// unless the pages are excluded from fork (see open(2)). Only change
+	// inheritance on this ring's own memory, never on a caller's buffer.
+	if err := syscall.Madvise(r.fixed, syscall.MADV_DONTFORK); err != nil {
+		syscall.Munmap(r.fixed)
 		r.event.Close()
 		return nil, err
 	}

@@ -190,3 +190,13 @@ func FeedbackWidths() [6]uint32 {
 	a.four.Store(true)
 	return [6]uint32{a.width(16), a.width(17), a.width(48), a.width(49), b.width(49), a.width(1)}
 }
+
+// The test holds an eligible file open until it has checked the mapping.
+func RingBufferRange() (uintptr, uintptr, error) {
+	r, err := fileRings[0].get()
+	if err != nil {
+		return 0, 0, err
+	}
+	start := uintptr(unsafe.Pointer(&r.fixed[0]))
+	return start, start + uintptr(len(r.fixed)), nil
+}

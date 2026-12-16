@@ -9,10 +9,13 @@ package poll_test
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"internal/poll"
 	"io"
 	"os"
 	"runtime"
+	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -521,4 +524,42 @@ func TestIOUringNotificationLoss(t *testing.T) {
 	if n, err := poll.RingCompletions(); n != 1 || err != nil {
 		t.Fatalf("unexpected completion after disable: %d %v", n, err)
 	}
+}
+
+// Linux exposes MADV_DONTFORK as the dc flag in /proc/self/smaps.
+// Check the entire registered region without forking during direct I/O.
+func TestIOUringBufferInheritance(t *testing.T) {
+	if os.Getenv("GO_TEST_URING") != "required" || poll.ConfiguredRingLimit() == 0 {
+		t.Skip("requires strict ring mode")
+	}
+	f, err := os.OpenFile(t.TempDir()+"/data", os.O_CREATE|os.O_RDWR|syscall.O_DIRECT, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	start, end, err := poll.RingBufferRange()
+	if err != nil {
+		t.Fatal(err)
+	}
+	smaps, err := os.ReadFile("/proc/self/smaps")
+	if err != nil {
+		t.Skipf("cannot inspect mappings: %v", err)
+	}
+	var lo, hi uintptr
+	for line := range strings.SplitSeq(string(smaps), "\n") {
+		if strings.HasPrefix(line, "VmFlags:") && lo <= start && start < hi {
+			if !slices.Contains(strings.Fields(line), "dc") {
+				t.Fatalf("registered memory at %#x is inherited: %s", start, line)
+			}
+			if hi >= end {
+				return
+			}
+			start = hi
+		} else if addr, _, ok := strings.Cut(line, " "); ok && strings.Contains(addr, "-") {
+			if _, err := fmt.Sscanf(addr, "%x-%x", &lo, &hi); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	t.Fatalf("no mapping flags for registered memory at %#x", start)
 }

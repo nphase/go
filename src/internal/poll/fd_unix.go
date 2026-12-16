@@ -18,8 +18,9 @@ import (
 // field of a larger type representing a network connection or OS file.
 type FD struct {
 	// Lock sysfd and serialize access to Read and Write methods.
-	directState
 	fdmu fdMutex
+
+	directState
 
 	// System file descriptor. Immutable until Close.
 	Sysfd int
