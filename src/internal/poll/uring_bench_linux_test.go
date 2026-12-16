@@ -114,7 +114,11 @@ func benchIO(b *testing.B, mode string) {
 	}
 	limit := benchSetting(b, "GO_URING_BENCH_LIMIT", 256)
 	rate := benchSetting(b, "GO_URING_BENCH_IOPS", 1000000000)
-	for _, depth := range []int{1, 8, 16, 32, 64, 128, 256} {
+	workers := []int{1, 8, 16, 32, 64, 128, 256}
+	if n := benchSetting(b, "GO_URING_BENCH_WORKERS", 256); n > 0 {
+		workers = []int{n}
+	}
+	for _, depth := range workers {
 		b.Run(fmt.Sprintf("workers=%d", depth), func(b *testing.B) {
 			var before uint32
 			if ringCompletions != nil {
