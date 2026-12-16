@@ -278,6 +278,7 @@ func openFileNolog(name string, flag int, perm FileMode) (*File, error) {
 
 	f := newFile(r, name, kindOpenFile, unix.HasNonblockFlag(flag))
 	f.pfd.SysFile = s
+	f.pfd.InitDirect(flag)
 	return f, nil
 }
 

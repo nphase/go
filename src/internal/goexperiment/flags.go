@@ -128,4 +128,7 @@ type Flags struct {
 
 	// RuntimeSecret enables the runtime/secret package.
 	RuntimeSecret bool
+
+	// IOUring enables experimental Linux direct file I/O through io_uring.
+	IOUring bool
 }
